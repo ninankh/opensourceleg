@@ -15,6 +15,13 @@ from opensourceleg.utilities.softrealtimeloop import SoftRealtimeLoop
 
 FREQUENCY = 200
 DT = 1 / FREQUENCY
+# The IMU streams from the estimation-filter class, whose base rate is 500 Hz on the GX5.
+# 200 is not an integer divisor of 500, so asking for 200 silently gets decimated to 250.
+# Stream at 500 Hz instead and keep only the newest packet each loop, so the effective
+# sampling rate is set by the loop (200 Hz) with <2 ms of staleness.
+IMU_FREQUENCY = 500
+IMU_UPDATE_TIMEOUT = 2  # ms; only reached when the packet buffer is dry
+IMU_MAX_PACKETS = 0  # 0 = return every buffered packet; update() keeps the last (newest)
 OFFLINE = False
 PREDICT_EVERY = 50  # loops between predictions; samples are still collected every loop
 CALIBRATION_CYCLES = 1000  # 5 s at 200 Hz
@@ -177,9 +184,9 @@ if __name__ == "__main__":
                 tag="foot_imu",
                 port=r"/dev/ttyAMA0",
                 baud_rate=921600,
-                frequency=FREQUENCY,
-                update_timeout=500,
-                max_packets=1,
+                frequency=IMU_FREQUENCY,
+                update_timeout=IMU_UPDATE_TIMEOUT,
+                max_packets=IMU_MAX_PACKETS,
                 return_packets=False,
                 offline=False,
             ),
@@ -187,9 +194,9 @@ if __name__ == "__main__":
                 tag="shank_imu",
                 port=r"/dev/ttyAMA2",
                 baud_rate=921600,
-                frequency=FREQUENCY,
-                update_timeout=500,
-                max_packets=1,
+                frequency=IMU_FREQUENCY,
+                update_timeout=IMU_UPDATE_TIMEOUT,
+                max_packets=IMU_MAX_PACKETS,
                 return_packets=False,
                 offline=False,
             ),
@@ -221,6 +228,25 @@ if __name__ == "__main__":
 
     angle = 0.0
     with vso, datalog:
+        # _validate_frequency() overwrites .frequency if the request was not a valid
+        # decimation, so this is the authoritative stream rate. Expect 500 for both.
+        LOGGER.info(
+            f"IMU stream rates: foot={vso.sensors['foot_imu'].frequency} Hz, "
+            f"shank={vso.sensors['shank_imu'].frequency} Hz"
+        )
+
+        # LordMicrostrainIMU.update() indexes data_packets[-1] with no empty-list guard,
+        # so reading before the streams have delivered a packet raises IndexError.
+        LOGGER.info("Waiting for IMU streams to start...")
+        for _ in range(100):
+            try:
+                vso.update()
+                break
+            except IndexError:
+                time.sleep(0.02)
+        else:
+            raise RuntimeError("No IMU packets received. Check IMU wiring, port and baud rate.")
+
         ankle_sensor = vso.sensors.get("ankle_encoder")
 
         if ankle_sensor is not None:
@@ -235,25 +261,43 @@ if __name__ == "__main__":
         LOGGER.info("calibrating imu offset, press enter to continue...")
         # input()
         foot_pitch_offset, shank_pitch_offset, foot_roll_offset, shank_roll_offset = calibrate_imu(vso)
-        setup_logger(datalog, features, prediction, angle)
+        # setup_logger(datalog, features, prediction, angle)
         LOGGER.info(f"Collecting {WINDOW_SIZE} samples before the first prediction...")
         loop = SoftRealtimeLoop(dt=DT)
         angle = 0.0
+        t = 0
+        datalog.track_function(lambda: t, "Time (s)")
+        datalog.track_function(lambda: features[3], "Stiffness (Nm/rad)")
+        datalog.track_function(lambda: features[0], "Ankle Angle IMU (deg)")
+        datalog.track_function(lambda: features[1], "Foot Sagittal Angle (deg)")
+        datalog.track_function(lambda: features[2], "Shank Sagittal Angle (deg)")
+        datalog.track_function(lambda: features[4], "Accel Y Foot (m/s^2)")
+        # (lambda: prediction["activity"], "Activity Label"),
+        datalog.track_function(lambda: ACTIVITY, "Activity Label")
         datalog.track_function(lambda: angle, "Ankle Angle Encoder (rad)")
-        for _t, _ in enumerate(loop):
-            vso.update()
-            features[:] = read_features(vso, foot_pitch_offset, shank_pitch_offset, foot_roll_offset, shank_roll_offset)
-            angle_raw = SIDE * np.rad2deg(vso.sensors["ankle_encoder"].position) - calib_offset
-            angle = ENCODER_ALPHA * angle_raw + (1 - ENCODER_ALPHA) * angle
-            # print(angle)
+        # These must advance at the same rate as "Time (s)". If they advance slower,
+        # packets are queueing faster than the loop drains them and the data is stale.
+        datalog.track_function(lambda: vso.sensors["foot_imu"].timestamp, "Foot IMU Time (s)")
+        datalog.track_function(lambda: vso.sensors["shank_imu"].timestamp, "Shank IMU Time (s)")
+        try:
+            for _t in loop:
+                vso.update()
+                features[:] = read_features(
+                    vso, foot_pitch_offset, shank_pitch_offset, foot_roll_offset, shank_roll_offset
+                )
+                angle_raw = SIDE * np.rad2deg(vso.sensors["ankle_encoder"].position) - calib_offset
+                angle = ENCODER_ALPHA * angle_raw + (1 - ENCODER_ALPHA) * angle
+                # print(angle)
 
-            datalog.update()
-            datalog.flush_buffer()
+                datalog.update()
 
-            # # Oldest sample is dropped, newest goes in the last column.
-            # window[:, :-1] = window[:, 1:]
-            # window[:, -1] = features
-            # samples_collected += 1
+                # # Oldest sample is dropped, newest goes in the last column.
+                # window[:, :-1] = window[:, 1:]
+                # window[:, -1] = features
+                # samples_collected += 1
 
-            # if ML_TESTING and samples_collected >= WINDOW_SIZE and samples_collected % PREDICT_EVERY == 0:
-            #     predict_activity(session, window, prediction)
+                # if ML_TESTING and samples_collected >= WINDOW_SIZE and samples_collected % PREDICT_EVERY == 0:
+                #     predict_activity(session, window, prediction)
+        finally:
+            print("exiting")
+            loop.print_report()
