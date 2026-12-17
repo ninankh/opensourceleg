@@ -33,8 +33,8 @@ MUX1_PIN = 39
 RP1_GPIOCHIP = 0
 ENABLE_HALL = True  # choose which sensors are used, logged, and printed.
 OFFLINE = False
-ENABLE_SYNC = False
-SYNC_PI_IP = "35.3.155.109"
+ENABLE_SYNC = True
+SYNC_PI_IP = "35.3.209.197"
 SYNC_PI_PORT = 5555
 SYNC_TIMEOUT_S = 0.5
 
@@ -88,7 +88,7 @@ SCALE = SCALE_PERC * 100.0 / STROKE_MM  # encoder counts per mm (~31956)
 # Slider Controller
 MIN_POS_ERROR_MM = 0.3  # arrival window (mm)
 APPROACH_GAIN = 0.4  # PWM cap per mm of remaining error (0.85 at 5 mm, 0.4 at 1 mm)
-APPROACH_FLOOR = 0.3  # min PWM while closing in; ~0.15 stalls under load (logged 2026-11-18)
+APPROACH_FLOOR = 0.4  # min PWM while closing in; ~0.15 stalls under load (logged 2026-11-18)
 PWM_MINIMUM_COMMAND = 0.15  # min PWM safety
 STALL_COUNTS = 200  # less motion than this (~0.006 mm) counts as stalled
 STALL_WINDOW_S = 0.2  # stalled this long -> raise the PWM floor
@@ -224,6 +224,7 @@ def go_to_position(  # noqa: C901
     stall_ref_cts = None
     stall_t0 = start_time
     stall_boost = 0.0
+    last_dir = 0
     current_angle = float("nan")  # logged as NaN when no ankle encoder
     wait_count = 0  # paused control steps, throttles the waiting readout
     readout_interval = FREQUENCY // READ_FREQUENCY
@@ -302,7 +303,8 @@ def go_to_position(  # noqa: C901
                 in_range_since = None
                 start_time = time.monotonic()
                 stall_ref_cts = None  # restart stall detection after a pause
-
+                stall_boost = 0.0
+                last_dir = 0
             if np.abs(desired_mm - actuator.motor_position_mm) < actuator.min_error:
                 actuator.stop()
                 return True
@@ -319,16 +321,21 @@ def go_to_position(  # noqa: C901
             # Saturated P control: full PWM far away, ramp down near the target,
             # floor (+ stall boost) to beat stiction. Sign of the error sets direction.
             error_mm = abs(actuator.cts_to_mm(error_cts))
-            moved = actuator.motor_position_cts - (stall_ref_cts or 0)
-            if stall_ref_cts is None or abs(moved) > STALL_COUNTS:
+            direction = int(np.sign(error_cts))
+            if last_dir != 0 and direction != last_dir:
+                stall_boost = 0.0  # overshoot: the spring likely assists the return
+                stall_ref_cts = None
+            last_dir = direction
+
+            if stall_ref_cts is None or abs(actuator.motor_position_cts - stall_ref_cts) > STALL_COUNTS:
                 stall_ref_cts = actuator.motor_position_cts
-                stall_t0 = current_time
-                stall_boost = 0.0
+                stall_t0 = current_time  # moving: keep the current boost, restart the stall timer
             elif current_time - stall_t0 > STALL_WINDOW_S:
                 stall_boost = min(stall_boost + STALL_BOOST_STEP, STALL_BOOST_MAX)
                 stall_t0 = current_time
+
             pwm_cap = max(APPROACH_FLOOR + stall_boost, APPROACH_GAIN * error_mm)
-            pwm = float(np.sign(error_cts)) * pwm_cap
+            pwm = float(direction) * pwm_cap
             _command_pwm(actuator, pwm)
 
             # Signed duty actually applied (after set_motor_pwm clamping)
@@ -433,7 +440,7 @@ def build_vso() -> VSO:
         tag="joint_encoder_ankle",
         bus="/dev/i2c-1",
         A1_adr_pin=False,
-        A2_adr_pin=False,
+        A2_adr_pin=True,
         zero_position=0,
         enable_diagnostics=False,
     )
